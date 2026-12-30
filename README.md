@@ -259,12 +259,11 @@ Nahimic 有个自己的自动登记机制，所以这里偶尔会出现你没加
 pacman -S mingw-w64-x86_64-gcc
 ```
 
-然后在 `src/` 目录里：
+然后在**仓库根目录**执行（脚本会自己进 `src/`，也会自己找 mingw64 的 bin）：
 
 
 
 ```
-# 在仓库根目录执行
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
@@ -288,6 +287,10 @@ g++ Shell.cpp bridge.cpp nahi.cpp app-res.o -o NHMToolbox.exe \
 ## 致谢
 
 「注入拦截」这个思路的来源是 GitHub 上 [samgeorg777/nahimic-game-crash-fix](https://github.com/samgeorg777/nahimic-game-crash-fix) 这个项目（MIT）—— 它指出了 Nahimic 真正的注入模块是哪一份，也指出哪份文件不能动。本工具是读了它对问题的描述之后，在本机自己研究、自己实现出来的。
+
+## 关于 AI 参与
+
+程序是 AI 写的，代码我没自己敲过。文字这边：`docs/使用说明-手写版.md` 是我自己写的，其余是我把要说的话讲给 AI、它整理成文。功能做什么、每处界面怎么用、什么算能用，由我定；哪里不对、哪里点着别扭，我提出来改，改完再试，来回几天才到现在这样。文档里跟程序实际对不上之处，是我的疏忽，以程序实际行为为准；发现哪处不准，开个 issue 说一声就行。
 
 
 
