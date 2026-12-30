@@ -3515,7 +3515,7 @@ L"本工具是个人自制的工具，专门给 Nahimic 的声音追踪做适配
 L"\n"
 L"做它带着公益的心思：网上靠听声辨位的辅助工具大多要收费、配置也麻烦，听障朋友玩需要听声辨位的游戏最吃亏，而 Nahimic 这个功能在本机试过确实能适配，作者就想让他们也能用上，省去折腾的麻烦，算是力所能及的小事。\n"
 L"\n"
-L"如果 Nahimic 的厂商不希望有这种第三方适配，请到项目的 GitHub 页面提一个 issue 告诉作者，作者会立刻停止分发并下架。\n"
+L"如果 Nahimic 的厂商不希望有这种第三方适配，请到项目的 GitHub 页面（github.com/sixwater2025/nhm-toolbox）提一个 issue 告诉作者，作者会立刻停止分发并下架。\n"
 L"\n"
 L"二、它只在你自己这台电脑上动手\n"
 L"\n"
@@ -3594,9 +3594,9 @@ L"不保证它在所有游戏、所有系统、所有 Nahimic 版本上都好用
 L"\n"
 L"九、别拿改过的版本乱传\n"
 L"\n"
-L"这是个人维护的免费版本，只在这个项目的 GitHub 页面上发布，没有上架任何应用商店。如果你是别处拿到的，请自己判断安不安全 —— 被别人改过的版本可能干任何事，跟作者无关。也请不要拿去卖、二次打包，或者用作者名义发修改版。\n"
+L"这是个人维护的免费版本，只在这个项目的 GitHub 页面（github.com/sixwater2025/nhm-toolbox）上发布，没有上架任何应用商店。如果你是别处拿到的，请自己判断安不安全 —— 被别人改过的版本可能干任何事，跟作者无关。也请不要拿去卖、二次打包，或者用作者名义发修改版。\n"
 L"\n"
-L"完整说明、已知问题和更新记录都放在本文件所在的 GitHub 仓库里。\n"
+L"完整说明、已知问题和更新记录都放在本文件所在的 GitHub 仓库（github.com/sixwater2025/nhm-toolbox）里。\n"
 L"\n"
 L"十、点「同意」意味着什么\n"
 L"\n"
@@ -3604,7 +3604,7 @@ L"点「我已阅读并同意」就表示：你已经完整读完、看懂了上
 L"\n"
 L"不同意就点「不同意，退出」。\n"
 L"\n"
-L"此免责声明由 AI 生成，作者在其基础上进行了修改。措辞若有不对或者哪里有问题，请到项目的 GitHub 页面提一个 issue，作者会更正，谢谢！";
+L"此免责声明由 AI 生成，作者在其基础上进行了修改。措辞若有不对或者哪里有问题，请到项目的 GitHub 页面（github.com/sixwater2025/nhm-toolbox）提一个 issue，作者会更正，谢谢！";
 
 static const wchar_t* DocPtrOf(int kind)
 {
@@ -3670,7 +3670,7 @@ static void DrawModal(Graphics& g)
 
     if (ui.modal == M_DISCLAIM) {
         // 启动时的免责声明：读完要么同意（可勾「下次不再显示」），要么退出
-        float W = 660, Hh = 520;
+        float W = 660, Hh = 552;
         float cx = (Wl - W) / 2, cy = (Hl - Hh) / 2;
         if (cy < 10) cy = 10;
         RectF rc = R(cx, cy, W, Hh);
@@ -3687,6 +3687,13 @@ static void DrawModal(Graphics& g)
         // 正文收尾指一下进程序后上哪儿看说明（强调色，别让人弹层一关就不知道说明书在哪）
         TextW(g, L"进程序以后，先点右上角那个「?」，使用说明都在里面。",
               x, cy + Hh - 124, W - 40, 22, 11, KCY, true);
+        // 项目主页：这行字可以点，点开就是浏览器里的仓库页（issue 也从那儿提）
+        {
+            RectF ghR = R(cx + 20, cy + Hh - 72, W - 40, 20);
+            Text(g, L"项目主页：github.com/sixwater2025/nhm-toolbox（点这里打开）",
+                 ghR.X / S, ghR.Y / S, ghR.Width / S, 18, 9.5, KCY, false, StringAlignmentNear);
+            HitAdd(gHitModal, L"ghLink", ghR);
+        }
         // 全文：进长文阅读器（跟 ? 里那份是同一份）
         RectF fub = R(cx + 20, cy + Hh - 46, 118, 32);
         RoundRect(g, fub, 6, KBTNBG2, true, KLINE2, 1.0f);
@@ -3740,15 +3747,15 @@ static void DrawModal(Graphics& g)
 
 
     if (ui.modal == M_HELP) {
-        float W = 560, Hh = 306;
+        float W = 560, Hh = 366;
         float cx = (Wl - W) / 2, cy = (Hl - Hh) / 2;
         RectF rc = R(cx, cy, W, Hh);
         ModalCard(g, rc, L"使用说明", L"两个版本文案不同，内容一样准；拿不准就看 AI 版");
-        const wchar_t* ids[3] = { L"doc:0", L"doc:1", L"doc:2" };
-        const wchar_t* t1[3] = { L"手写版", L"AI 版", L"免责声明 · 全文" };
-        const wchar_t* t2[3] = { L"作者本人写的，语气随意一点", L"按界面上每一块排的，哪块不会就翻到哪块", L"跟第一次打开时弹的是同一份，想重读就看这里" };
+        const wchar_t* ids[4] = { L"doc:0", L"doc:1", L"doc:2", L"ghOpen" };
+        const wchar_t* t1[4] = { L"手写版", L"AI 版", L"免责声明 · 全文", L"项目主页" };
+        const wchar_t* t2[4] = { L"作者本人写的，语气随意一点", L"按界面上每一块排的，哪块不会就翻到哪块", L"跟第一次打开时弹的是同一份，想重读就看这里", L"github.com/sixwater2025/nhm-toolbox · 提 issue、看更新都在这儿" };
         float bx = cx + 18, by = cy + 64, bw = W - 36, bh = 50;
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 4; k++) {
             float yy = by + k * (bh + 10);
             RectF b = R(bx, yy, bw, bh);
             RoundRect(g, b, 6, KBTNBG2, true, KLINE2, 1.0f);
@@ -5879,6 +5886,20 @@ static void OnClick(int px, int py)
             return;
         }
         if (id == L"dscQuit") { Log(L"免责声明：不同意，退出"); DestroyWindow(gHwnd); return; }
+        if (id == L"ghLink") {
+            // 打开项目主页（issue 也从那儿提）。失败只是弹一次系统提示，不影响任何功能
+            HINSTANCE r = ShellExecuteW(NULL, L"open", L"https://github.com/sixwater2025/nhm-toolbox", NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32) Log(L"项目主页：ShellExecuteW 失败，可能没装默认浏览器");
+            else Log(L"项目主页：已交给浏览器打开");
+            Redraw();
+            return;
+        }
+        if (id == L"ghOpen") {
+            HINSTANCE r2 = ShellExecuteW(NULL, L"open", L"https://github.com/sixwater2025/nhm-toolbox", NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)r2 <= 32) Log(L"项目主页：ShellExecuteW 失败，可能没装默认浏览器");
+            else Log(L"项目主页：已交给浏览器打开");
+            return;
+        }
         if (id.rfind(L"dev:", 0) == 0) {
             int i = _wtoi(id.c_str() + 4);
             std::wstring keepId = (i >= 0 && i < (int)ui.devs.size()) ? ui.devs[i].id : L"";
