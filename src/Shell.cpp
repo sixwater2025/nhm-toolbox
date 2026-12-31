@@ -57,11 +57,38 @@ static const Color KOV     = C(4, 9, 15);
 
 static RectF R(float x, float y, float w, float h) { return RectF(x * S, y * S, w * S, h * S); }
 
+// ===== 多语言查表（实验）=====
+// 界面上所有文字最后都从 Text / TextW / MeasureText / Fmt 这几个出口画出去，
+// 所以在出口把「中文原文」换成译文就够了，几千个调用点一个字都不用改。
+// 语言包放在 exe 同目录的 lang\<代码>.ini，一行一条「原文=译文」，UTF-8，可手改、可自己加语言。
+// 查不到条目就照原样显示中文，缺译不影响程序跑。
+static std::map<std::wstring, std::wstring> gLang;
+static std::wstring gLangCode = L"zh-CN";
+static std::wstring Tr(const std::wstring& s)
+{
+    if (gLang.empty()) return s;
+    std::map<std::wstring, std::wstring>::const_iterator it = gLang.find(s);
+    return (it == gLang.end()) ? s : it->second;
+}
+
+// 日志行大多是「中文前缀：具体内容」拼出来的，整条查不到条目。
+// 这里拆出第一个全角冒号前的部分单独查表，前缀翻了、后面原样带过去。
+static std::wstring TrLog(const std::wstring& s)
+{
+    if (gLang.empty()) return s;
+    size_t p = s.find(L'\uff1a');
+    if (p == std::wstring::npos || p > 24) return Tr(s);
+    std::map<std::wstring, std::wstring>::const_iterator it = gLang.find(s.substr(0, p + 1));
+    if (it == gLang.end()) return Tr(s);
+    return it->second + s.substr(p + 1);
+}
+
 static std::wstring Fmt(const wchar_t* fmt, ...)
 {
+    std::wstring f2 = Tr(fmt);      // 格式串本身也可以翻：%d 条 → %d items
     wchar_t b[2048];
     va_list ap; va_start(ap, fmt);
-    _vsnwprintf_s(b, 2048, _TRUNCATE, fmt, ap);
+    _vsnwprintf_s(b, 2048, _TRUNCATE, f2.c_str(), ap);
     va_end(ap);
     return b;
 }
@@ -125,8 +152,8 @@ struct DevItem {
 static std::wstring ChName(int ch)
 {
     switch (ch) {
-    case 2: return L"立体声";
-    case 4: return L"四声道";
+    case 2: return Tr(L"立体声");
+    case 4: return Tr(L"四声道");
     case 6: return L"5.1";
     case 8: return L"7.1";
     }
@@ -142,7 +169,7 @@ struct RunApp {
     bool win = false;     // 它现在有没有开着窗口（没有的属于托盘/后台）
 };
 
-enum Modal { M_NONE = 0, M_ADD, M_PURE, M_DEV, M_HELP, M_PROC, M_RES, M_ARPICK, M_REPAIRLOC, M_DISCLAIM, M_DOC };
+enum Modal { M_NONE = 0, M_ADD, M_PURE, M_DEV, M_HELP, M_PROC, M_RES, M_ARPICK, M_REPAIRLOC, M_DISCLAIM, M_DOC, M_LANG };
 
 struct Ui {
     int sel = -1;
@@ -156,6 +183,7 @@ struct Ui {
     int docKind = 1;             // 长文弹层看的是哪一份：0 = 手写版 / 1 = AI 版 / 2 = 免责声明全文
     float docScroll = 0;         // 长文弹层已经滚了多少（逻辑像素）
     int docBack = 0;             // 长文弹层从哪儿进来的：0 = ? 选择窗 / 1 = 启动免责弹层
+    int langBack = 0;            // 语言选择窗从哪儿进来的：0 = ? 选择窗 / 1 = 启动免责弹层（关掉得退回去，不能算同意）
     std::vector<std::wstring> log;
     std::vector<DevItem> devs;
     int devSel = -1;
@@ -268,7 +296,7 @@ static bool InRect(RectF r, float x, float y)
 
 static void Log(const std::wstring& s)
 {
-    ui.log.push_back(NowHMS() + L"  " + s);
+    ui.log.push_back(NowHMS() + L"  " + TrLog(s));
     if (ui.log.size() > 300) ui.log.erase(ui.log.begin());
 }
 static void Toast(const std::wstring& s)
@@ -306,19 +334,37 @@ static void Dot(Graphics& g, float cx, float cy, float r, Color c)
     SolidBrush b(c);
     g.FillEllipse(&b, cx * S - r * S, cy * S - r * S, r * 2 * S, r * 2 * S);
 }
+// 译文放不下时按宽度等比缩字号（下限 78%），实在不行才走原来的省略号。
+// 只在外语模式生效：中文模式下 gLang 是空的，直接返回原字号，零开销。
+static float FitSize(Graphics& g, FontFamily& ff, const std::wstring& ts, float size, bool bold, float w)
+{
+    if (gLang.empty() || ts.empty() || w <= 0) return size;
+    Font probe(&ff, size * S, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+    StringFormat mf;
+    mf.SetFormatFlags(StringFormatFlagsNoWrap);
+    RectF need;
+    g.MeasureString(ts.c_str(), (INT)ts.size(), &probe, RectF(0, 0, 100000 * S, 400 * S), &mf, &need);
+    float avail = w * S;
+    if (avail < 1.0f || need.Width < 1.0f) return size;
+    float k = avail / need.Width;
+    if (k >= 0.995f) return size;
+    if (k < 0.78f) k = 0.78f;
+    return size * k;
+}
 static void Text(Graphics& g, const std::wstring& s, float x, float y, float w, float h,
                  float size, Color c, bool bold = false, StringAlignment align = StringAlignmentNear,
                  const wchar_t* fam = NULL)
 {
     FontFamily ff(fam ? fam : FONT);
-    Font font(&ff, size * S, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+    std::wstring ts = Tr(s);
+    Font font(&ff, FitSize(g, ff, ts, size, bold, w) * S, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
     SolidBrush br(c);
     StringFormat fmt;
     fmt.SetAlignment(align);
     fmt.SetLineAlignment(StringAlignmentNear);
     fmt.SetFormatFlags(StringFormatFlagsNoWrap);
     fmt.SetTrimming(StringTrimmingEllipsisCharacter);
-    g.DrawString(s.c_str(), (INT)s.size(), &font, RectF(x * S, y * S, w * S, h * S), &fmt, &br);
+    g.DrawString(ts.c_str(), (INT)ts.size(), &font, RectF(x * S, y * S, w * S, h * S), &fmt, &br);
 }
 static void TextW(Graphics& g, const std::wstring& s, float x, float y, float w, float h,
                   float size, Color c, bool bold = false, StringAlignment align = StringAlignmentNear)
@@ -331,7 +377,19 @@ static void TextW(Graphics& g, const std::wstring& s, float x, float y, float w,
     fmt.SetTrimming(StringTrimmingEllipsisWord);
     fmt.SetLineAlignment(StringAlignmentNear);
     fmt.SetAlignment(align);
-    g.DrawString(s.c_str(), (INT)s.size(), &font, RectF(x * S, y * S, w * S, h * S), &fmt, &br);
+    std::wstring ts = Tr(s);
+    g.DrawString(ts.c_str(), (INT)ts.size(), &font, RectF(x * S, y * S, w * S, h * S), &fmt, &br);
+}
+// 按给定宽度折行后的高度（免责那句提示要按译文长短调卡片高度，不能写死）
+static float MeasureTextH(Graphics& g, const std::wstring& t, float size, float w, bool bold = false)
+{
+    FontFamily ff(FONT);
+    Font font(&ff, size * S, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+    StringFormat fmt;
+    RectF out;
+    std::wstring tt = Tr(t);
+    g.MeasureString(tt.c_str(), (INT)tt.size(), &font, RectF(0, 0, w * S, 4000 * S), &fmt, &out);
+    return out.Height / S;
 }
 static float MeasureText(Graphics& g, const std::wstring& t, float size, bool bold = false)
 {
@@ -340,12 +398,14 @@ static float MeasureText(Graphics& g, const std::wstring& t, float size, bool bo
     StringFormat fmt;
     fmt.SetFormatFlags(StringFormatFlagsNoWrap);
     RectF out;
-    g.MeasureString(t.c_str(), (INT)t.size(), &font, RectF(0, 0, 4000 * S, 60 * S), &fmt, &out);
+    std::wstring tt = Tr(t);
+    g.MeasureString(tt.c_str(), (INT)tt.size(), &font, RectF(0, 0, 4000 * S, 60 * S), &fmt, &out);
     return out.Width / S;
 }
 // 名字太长时按可用宽度截断 + 省略号，别让文字被框硬切在半个字上
 static std::wstring EllipText(Graphics& g, std::wstring t, float size, float maxW)
 {
+    t = Tr(t);                      // 先换译文，再按译文的实际宽度量
     if (maxW <= 8) return t;
     if (MeasureText(g, t, size) <= maxW - 4) return t;
     while (!t.empty()) {
@@ -356,11 +416,15 @@ static std::wstring EllipText(Graphics& g, std::wstring t, float size, float max
 }
 // fixedW>0 时按给定宽度画（让「原生」「已停用」「没插上」三个标签一样宽高，不随字数变）
 static void Badge(Graphics& g, float x, float y, const std::wstring& t, Color fg, Color bg,
-                  float size = 9.f, float fixedW = 0.f)
+                  float size = 9.f, float fixedW = 0.f, float maxW = 0.f)
 {
     float w = (fixedW > 0.f) ? fixedW : (12 + MeasureText(g, t, size) + 6);
+    // maxW>0：给固定落点的徽章封顶。译文一长（德语、俄语那种）整枚框会冲出栏宽压到别处，
+    // 宁可截成省略号，也不让框越界。
+    std::wstring txt = t;
+    if (maxW > 0.f && w > maxW) { w = maxW; txt = EllipText(g, t, size, w - 12); }
     RoundRect(g, R(x, y, w, 17), 3, bg, true, fg, 1.0f);
-    Text(g, t, x + 5, y + 1, w - 7, 15, size, fg, false, StringAlignmentCenter);
+    Text(g, txt, x + 5, y + 1, w - 7, 15, size, fg, false, StringAlignmentCenter);
 }
 static void Chip(Graphics& g, std::vector<Hit>& hits, float x, float y, const std::wstring& t,
                  Color fg, Color bg, Color bd, const std::wstring& id, float size = 10.5f)
@@ -603,6 +667,15 @@ static void CfgLoad()
             cur = &gCfg.back();
             continue;
         }
+        // [lang:xx-XX] 里的译文必须原样存：行尾空格、前导空格都是译文的一部分（「Entry: 」那种）
+        if (cur && cur->name.rfind(L"lang:", 0) == 0) {
+            size_t eq2 = line.find(L'=');
+            if (eq2 != std::wstring::npos) {
+                std::wstring k2 = line.substr(0, eq2), v2 = line.substr(eq2 + 1);
+                if (!k2.empty()) cur->kv.push_back(std::make_pair(k2, v2));
+            }
+            continue;
+        }
         size_t eq = s.find(L'=');
         if (cur && eq != std::wstring::npos) {
             std::wstring k = CfgTrim(s.substr(0, eq)), v = CfgTrim(s.substr(eq + 1));
@@ -622,6 +695,14 @@ static void CfgFlush()
                     out += gCfg[i].kv[j].first + L"=" + gCfg[i].kv[j].second + L"\r\n";
                 out += L"\r\n";
             }
+    // 收进配置的译文（[lang:xx-XX]）放在最后：这块可能有几万行，不跟常用配置抢前面
+    for (size_t i = 0; i < gCfg.size(); i++)
+        if (gCfg[i].name.rfind(L"lang:", 0) == 0) {
+            out += L"[" + gCfg[i].name + L"]\r\n";
+            for (size_t j = 0; j < gCfg[i].kv.size(); j++)
+                out += gCfg[i].kv[j].first + L"=" + gCfg[i].kv[j].second + L"\r\n";
+            out += L"\r\n";
+        }
     WriteUtf8File(CfgPath(), out);
 }
 static CfgSec* CfgFind(const std::wstring& sec)
@@ -655,6 +736,13 @@ static std::vector<std::pair<std::wstring, std::wstring>> CfgGetSection(const st
     if (!s) return std::vector<std::pair<std::wstring, std::wstring>>();
     return s->kv;
 }
+static std::vector<std::wstring> CfgSectionNames()
+{
+    CfgLoad();
+    std::vector<std::wstring> v;
+    for (size_t i = 0; i < gCfg.size(); i++) v.push_back(gCfg[i].name);
+    return v;
+}
 static void CfgSetSection(const std::wstring& sec, const std::vector<std::pair<std::wstring, std::wstring>>& kv)
 {
     CfgLoad();
@@ -665,6 +753,335 @@ static void CfgSetSection(const std::wstring& sec, const std::vector<std::pair<s
     CfgFlush();
 }
 static void NsTrim(std::wstring* s);   // 定义在后面
+
+// ===== 语言包加载（实验）=====
+// 上限放到 8 MB：真要把 800 多条文案全翻成几门语言，256 KB 不够用。
+static std::wstring ReadUtf8FileBig(const std::wstring& path)
+{
+    std::string bytes;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz;
+        sz.QuadPart = 0;
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 8 * 1024 * 1024) {
+            bytes.resize((size_t)sz.QuadPart);
+            DWORD got = 0;
+            if (!ReadFile(h, &bytes[0], (DWORD)bytes.size(), &got, NULL)) bytes.clear();
+            else bytes.resize(got);
+        }
+        CloseHandle(h);
+    }
+    if (bytes.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), NULL, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), &w[0], n);
+    return w;
+}
+static std::wstring ExeDirPath()
+{
+    wchar_t dir[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, dir, MAX_PATH);
+    wchar_t* p = wcsrchr(dir, L'\\');
+    if (p) *(p + 1) = 0;
+    return std::wstring(dir);
+}
+// 看 NHMToolbox.ini 的 [app] lang（默认 zh-CN）；语言包不在就整程序回落中文
+// 语言包里用 \n \t \\ 表示真换行、真制表、反斜杠；其它反斜杠原样保留
+static std::wstring Unesc(const std::wstring& s)
+{
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == L'\\' && i + 1 < s.size()) {
+            wchar_t c = s[i + 1];
+            if (c == L'n') { o += L'\n'; i++; continue; }
+            if (c == L't') { o += L'\t'; i++; continue; }
+            if (c == L's') { o += L' '; i++; continue; }
+            if (c == L'\\') { o += L'\\'; i++; continue; }
+        }
+        o += s[i];
+    }
+    return o;
+}
+// 反过来：把真换行/制表/反斜杠写回 \n \t \\，这样译文能一行存进配置（配置是按行读的，
+// 值里带真换行会被拆成好几行，读回来只剩第一段——文档类长译文必须走这条）
+static std::wstring Esc(const std::wstring& s)
+{
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c == L'\\') { o += L"\\\\"; continue; }
+        if (c == L'\n') { o += L"\\n"; continue; }
+        if (c == L'\t') { o += L"\\t"; continue; }
+        if (c == L'\r') continue;
+        o += c;
+    }
+    return o;
+}
+static std::wstring LangPackPath(const std::wstring& code);   // 定义在下面的「语言选择」段里
+static void LangLoad()
+{
+    gLang.clear();
+    gLangCode = CfgGet(L"app", L"lang", L"zh-CN");
+    if (gLangCode.empty()) gLangCode = L"zh-CN";
+    if (gLangCode != L"zh-CN") {
+        // 先看配置里收进来的那份（[lang:xx-XX]）：收进来以后语言包文件就可以删了
+        std::vector<std::pair<std::wstring, std::wstring>> sec = CfgGetSection(L"lang:" + gLangCode);
+        for (size_t i = 0; i < sec.size(); i++) {
+            std::wstring k = Unesc(sec[i].first), v = Unesc(sec[i].second);   // 配置里存的是转义形式
+            if (!k.empty()) gLang[k] = v;
+        }
+        if (!gLang.empty()) {
+            DbgLog(Fmt(L"lang=%s entries=%d src=cfg", gLangCode.c_str(), (int)gLang.size()));
+            return;
+        }
+        std::wstring p = LangPackPath(gLangCode);
+        std::wstring t = p.empty() ? L"" : ReadUtf8FileBig(p);
+        if (t.empty()) {
+            gLangCode = L"zh-CN";
+        } else {
+            if (t[0] == 0xFEFF) t.erase(0, 1);
+            size_t pos = 0;
+            while (pos <= t.size()) {
+                size_t e = t.find_first_of(L"\r\n", pos);
+                std::wstring line = t.substr(pos, (e == std::wstring::npos ? t.size() : e) - pos);
+                pos = (e == std::wstring::npos) ? t.size() + 1 : e + 1;
+                std::wstring s = line;
+                while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+                // 行尾空格一律保留：日志前缀那种「Entry: 」后面的空格就是译文的一部分，
+                // 裁掉会变成「Entry:xxx」。key 的前导空格同理，也不能动。
+                if (!s.empty() && s[0] == 0xFEFF) s.erase(0, 1);
+                if (s.empty() || s[0] == L';' || s[0] == L'#') continue;
+                size_t eq = s.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                // key 只去右边的空白：有些界面碎片本身带前导空格（如 "  ·  原生"），得原样对上
+                std::wstring k = Unesc(s.substr(0, eq)), v = Unesc(s.substr(eq + 1));
+                if (!k.empty()) gLang[k] = v;
+            }
+        }
+    }
+    DbgLog(Fmt(L"lang=%s entries=%d", gLangCode.c_str(), (int)gLang.size()));
+}
+
+// ---------------------------------------------------------------- 语言选择
+// 列表＝内置的中文 + 已经收进配置的每一门（[lang:xx-XX]）+ exe 同目录 lang\*.ini 里的每一门。
+// 点一门语言＝当场生效，同时把这份译文收进 NHMToolbox.ini；收进去以后 lang 目录下的文件就可以删了。
+struct LangItem { std::wstring code, name; int src; };   // src: 0 = 内置中文 / 1 = 在配置里 / 2 = 来自语言包文件
+static std::vector<LangItem> gLangs;
+static std::wstring gTrayTipSrc;   // 托盘那行提示的原文：切语言要按原文重写，拿译文再翻一次会翻不回来
+static void TrayAdd(const std::wstring& tip);
+static void Redraw();
+
+// 语言包放哪儿：优先 lang\code.nhmlang，兼容老的 lang\code.ini（两种都认，新包用 .nhmlang）
+static std::wstring LangPackPath(const std::wstring& code)
+{
+    std::wstring base = ExeDirPath() + L"lang\\" + code;
+    std::wstring p1 = base + L".nhmlang";
+    if (GetFileAttributesW(p1.c_str()) != INVALID_FILE_ATTRIBUTES) return p1;
+    std::wstring p2 = base + L".ini";
+    if (GetFileAttributesW(p2.c_str()) != INVALID_FILE_ATTRIBUTES) return p2;
+    return L"";
+}
+// 语言包里那套解析规则（跟 LangLoad 一模一样），这里收成 key/value 供「收进配置」用
+static bool LangReadPackFile(const std::wstring& path, std::vector<std::pair<std::wstring, std::wstring>>* out)
+{
+    out->clear();
+    std::wstring t = ReadUtf8FileBig(path);
+    if (t.empty()) return false;
+    if (t[0] == 0xFEFF) t.erase(0, 1);
+    size_t pos = 0;
+    while (pos <= t.size()) {
+        size_t e = t.find_first_of(L"\r\n", pos);
+        std::wstring line = t.substr(pos, (e == std::wstring::npos ? t.size() : e) - pos);
+        pos = (e == std::wstring::npos) ? t.size() + 1 : e + 1;
+        if (!line.empty() && line[0] == 0xFEFF) line.erase(0, 1);
+        if (line.empty() || line[0] == L';' || line[0] == L'#') continue;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring k = Unesc(line.substr(0, eq)), v = Unesc(line.substr(eq + 1));
+        if (!k.empty()) out->push_back(std::make_pair(k, v));
+    }
+    return !out->empty();
+}
+static bool LangInCfg(const std::wstring& code)
+{
+    return !CfgGetSection(L"lang:" + code).empty();
+}
+// 存进配置前把真换行等转成 \n（配置按行读，值里混真换行会被拆断）
+static void LangEscKv(std::vector<std::pair<std::wstring, std::wstring> >* kv)
+{
+    for (size_t i = 0; i < kv->size(); i++)
+        (*kv)[i].second = Esc((*kv)[i].second);
+}
+// 把语言包整份收进配置；收完之后 lang 目录下的那个文件删掉也不影响
+static bool LangImport(const std::wstring& code)
+{
+    std::vector<std::pair<std::wstring, std::wstring>> kv;
+    std::wstring path = LangPackPath(code);
+    if (path.empty() || !LangReadPackFile(path, &kv)) {
+        DbgLog(L"收进配置失败：没有这个语言包 " + code);
+        return false;
+    }
+    LangEscKv(&kv);
+    CfgSetSection(L"lang:" + code, kv);
+    DbgLog(Fmt(L"语言包已收进配置：%s entries=%d（这个文件现在可以删了）", code.c_str(), (int)kv.size()));
+    return true;
+}
+// 文件名就是语言代码：Tokyo-ja.nhmlang → Tokyo-ja；中文名文件名认不出来就退回 xx-XX
+static std::wstring LangCodeFromPath(const std::wstring& path)
+{
+    size_t s = path.find_last_of(L"\\/");
+    std::wstring fn = (s == std::wstring::npos) ? path : path.substr(s + 1);
+    size_t dot = fn.find_last_of(L'.');
+    if (dot != std::wstring::npos) fn = fn.substr(0, dot);
+    std::wstring code;
+    for (size_t i = 0; i < fn.size(); i++) {
+        wchar_t c = fn[i];
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'-' || c == L'_') code += c;
+    }
+    if (code.empty()) code = L"xx-XX";
+    if (code == L"zh-CN") code = L"zh-CN-2";   // 内置中文不许被覆盖
+    return code;
+}
+// 从任意位置的文件导入一份语言包（「导入语言包…」按钮走的就是这儿）
+static bool LangImportFile(const std::wstring& path, std::wstring* codeOut)
+{
+    std::vector<std::pair<std::wstring, std::wstring>> kv;
+    if (!LangReadPackFile(path, &kv)) {
+        DbgLog(L"导入失败：这个文件里没有一条能用的 key=value " + path);
+        return false;
+    }
+    std::wstring code = LangCodeFromPath(path);
+    LangEscKv(&kv);
+    CfgSetSection(L"lang:" + code, kv);
+    DbgLog(Fmt(L"导入语言包：%s → 配置 [lang:%s] entries=%d", path.c_str(), code.c_str(), (int)kv.size()));
+    *codeOut = code;
+    return true;
+}
+// 文件选择框：只认 .nhmlang（新格式），老 .ini 也留着，方便别人手里已有的包直接用
+static std::wstring PickLangPack()
+{
+    static wchar_t file[MAX_PATH * 2];
+    file[0] = 0;
+    static std::wstring filter;
+    if (filter.empty()) {
+        std::wstring a = Tr(L"语言包"), b = Tr(L"所有文件 (*.*)");
+        filter = a + std::wstring(1, L'\0') + L"*.nhmlang;*.ini" + std::wstring(1, L'\0')
+                 + b + std::wstring(1, L'\0') + L"*.*" + std::wstring(2, L'\0');
+    }
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = gHwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH * 2;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    std::wstring t = Tr(L"选一份语言包（.nhmlang）");
+    ofn.lpstrTitle = t.c_str();
+    if (!GetOpenFileNameW(&ofn)) return L"";
+    return std::wstring(file);
+}
+// 语言包可自带名字：文件里写一行 @name=English。没有就查配置里那份、再查内置表，最后拿语言代码当名字
+static std::wstring LangNameOf(const std::wstring& code)
+{
+    std::wstring p = LangPackPath(code);
+    std::wstring t = p.empty() ? L"" : ReadUtf8FileBig(p);
+    if (!t.empty()) {
+        if (t[0] == 0xFEFF) t.erase(0, 1);
+        size_t pos = 0;
+        while (pos <= t.size()) {
+            size_t e = t.find_first_of(L"\r\n", pos);
+            std::wstring line = t.substr(pos, (e == std::wstring::npos ? t.size() : e) - pos);
+            pos = (e == std::wstring::npos) ? t.size() + 1 : e + 1;
+            if (line.rfind(L"@name=", 0) == 0) {
+                std::wstring v = line.substr(6);
+                while (!v.empty() && (v.back() == L'\r' || v.back() == L' ')) v.pop_back();
+                if (!v.empty()) return v;
+            }
+        }
+    }
+    std::vector<std::pair<std::wstring, std::wstring>> sec = CfgGetSection(L"lang:" + code);
+    for (size_t i = 0; i < sec.size(); i++)
+        if (sec[i].first == L"@name" && !sec[i].second.empty()) return sec[i].second;
+    if (code == L"en-US") return L"English";
+    if (code == L"ja-JP") return L"日本語";
+    if (code == L"ko-KR") return L"한국어";
+    if (code == L"ru-RU") return L"Русский";
+    if (code == L"de-DE") return L"Deutsch";
+    return code;
+}
+static void LangScan()
+{
+    gLangs.clear();
+    LangItem zh; zh.code = L"zh-CN"; zh.name = L"中文（简体）"; zh.src = 0;
+    gLangs.push_back(zh);
+    // ① 配置里已经收进来的（文件删了也在这儿）
+    std::vector<std::wstring> secs = CfgSectionNames();
+    for (size_t i = 0; i < secs.size(); i++) {
+        if (secs[i].rfind(L"lang:", 0) != 0) continue;
+        std::wstring code = secs[i].substr(5);
+        if (code.empty() || code == L"zh-CN") continue;
+        LangItem it; it.code = code; it.src = 1; it.name = LangNameOf(code);
+        gLangs.push_back(it);
+    }
+    // ② 语言包文件里的（已经在配置里的跳过，不重复列）：.nhmlang 新格式 + 老 .ini 都认
+    const wchar_t* pats[2] = { L"lang\\*.nhmlang", L"lang\\*.ini" };
+    for (int pi = 0; pi < 2; pi++) {
+        WIN32_FIND_DATAW fd;
+        std::wstring pat = ExeDirPath() + pats[pi];
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring fn = fd.cFileName;
+            size_t dot = fn.find_last_of(L'.');
+            if (dot == std::wstring::npos || dot == 0) continue;
+            std::wstring code = fn.substr(0, dot);
+            if (code == L"zh-CN") continue;
+            bool dup = false;
+            for (size_t j = 0; j < gLangs.size(); j++) if (gLangs[j].code == code) { dup = true; break; }
+            if (dup) continue;
+            LangItem it; it.code = code; it.src = 2; it.name = LangNameOf(code);
+            gLangs.push_back(it);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+}
+// 当前这门在列表里的显示名（列表还没扫过就先扫一次）
+static std::wstring LangCurName()
+{
+    if (gLangs.empty()) LangScan();
+    for (size_t i = 0; i < gLangs.size(); i++)
+        if (gLangs[i].code == gLangCode) return gLangs[i].name;
+    return gLangCode;
+}
+// 换语言：先收进配置（点一次之后语言包文件就能删）→ 落配置 → 重读 → 托盘提示按原文重写 → 整窗重绘
+static void LangApply(const std::wstring& rawCode)
+{
+    // 只认语言代码本身：后面粘了别的东西（命令行带参数、手改配置多打空格）先截掉
+    std::wstring code = rawCode;
+    size_t bad = code.find_first_of(L" \t\r\n\"");
+    if (bad != std::wstring::npos) code = code.substr(0, bad);
+    if (code.empty()) code = L"zh-CN";
+    if (code != L"zh-CN") {
+        bool inCfg = LangInCfg(code);
+        if (!inCfg) {
+            // 配置里还没有：先确认包在，再整份收进配置；收不进来就什么都不改
+            std::wstring p = LangPackPath(code);
+            if (p.empty()) {
+                DbgLog(L"切换语言：没这门语言包，跳过 " + code);
+                return;
+            }
+            if (!LangImport(code)) { DbgLog(L"切换语言：收进配置失败，跳过 " + code); return; }
+        }
+    }
+    CfgSet(L"app", L"lang", code);
+    LangLoad();                       // 包读不到会自己回落中文并改 gLangCode，这里按它实际生效的结果记
+    DbgLog(L"切换语言 → " + gLangCode);
+    if (!gTrayTipSrc.empty()) TrayAdd(gTrayTipSrc);
+    Redraw();
+}
 
 // 老版本把配置拆在三个文件里：首次启动（还没有 NHMToolbox.ini）时读进来合并，然后删掉旧文件。
 // 内容都是我们自己写的，合并完就没用了。
@@ -766,8 +1183,12 @@ static std::wstring DisplayNameOf(const std::wstring& exe, const std::wstring& s
     if (!exe.empty() && DatHasExe(exe, &dl) && !dl.name.empty()) base = dl.name;   // ①
     if (base.empty()) base = stored.empty() ? exe : stored;
     base = NiceName(base);
-    std::wstring zh = ZhName(base);                                              // ④
-    if (!zh.empty()) return zh;
+    // 中文模式才去查「原厂英文名 → 中文译名」那张表；外语模式直接用厂商自己写的英文名。
+    // 那张表只是中文的译名，英文原名本来就在左边那一列，不存在"翻不出来"的问题。
+    if (gLang.empty()) {
+        std::wstring zh = ZhName(base);                                          // ④
+        if (!zh.empty()) return zh;
+    }
     return base.empty() ? exe : base;
 }
 
@@ -1384,9 +1805,17 @@ static void SecHead(Graphics& g, float x, float y, float w, const wchar_t* title
 {
     const float HD_H = 36;
     RoundRect(g, R(x, y, w, HD_H), 6, KCARD, true, KLINE, 1.0f);
-    Text(g, title, x + 14, y + 9, 220, 20, 13.5f, KTX, true);
-    if (!right.empty())
-        Text(g, right, x + 110, y + 11, w - 110 - 38, 18, 11.5f, rightFg, false, StringAlignmentFar);
+    Text(g, EllipText(g, title, 13.5f, 220), x + 14, y + 9, 220, 20, 13.5f, KTX, true);
+    if (!right.empty()) {
+        // 右边那串（「4 条」之类）右对齐时宽度是死的，译文一长就整串反向往左顶，压在标题上。
+        // 按标题实测宽度让位：给标题留出它的实际宽度 + 10，剩下的才归右串，不够就截省略号。
+        float tw = MeasureText(g, title, 13.5f, true);
+        if (tw > 220) tw = 220;
+        float rx = x + 14 + tw + 10;
+        float rw = (x + w - 38) - rx;
+        if (rw < 24) rw = 24;
+        Text(g, EllipText(g, right, 11.5f, rw - 2), rx, y + 11, rw, 18, 11.5f, rightFg, false, StringAlignmentFar);
+    }
     // 折叠箭头（几何画）：收起朝右、展开朝下；箭头在行尾，整条行都是热区
     float cxp = (x + w - 14) * S, cyp = (y + HD_H / 2) * S;
     PointF tri[3];
@@ -1521,7 +1950,16 @@ static void DrawLeft(Graphics& g, float H)
                 if (wExe > widest) widest = wExe;
                 if (widest > nameMax) widest = nameMax;
                 float tagX = nameX + widest + 10;
-                TagChip(g, gHitMain, tagX, cy, tagW, tagTxt, tgFg, tgBg, tgFg, L"");
+                // 标签只能长到「行尾按钮左边」为止：译文一长（德语那种「Werkslizenz …」）整枚框会
+                // 顶着按钮甚至冲出栏宽，压在标题和窗口边上。到顶就截省略号，实在没地方就不画。
+                float tagMaxW = panelX + panelW - 11 - chipsW - 8 - tagX;
+                if (tagMaxW < 34) { tagMaxW = 0; }
+                if (tagMaxW > 0 && tagW > tagMaxW) {
+                    tagW = tagMaxW;
+                    tagTxt = EllipText(g, tagTxt, 12, tagW - 14);
+                }
+                if (tagMaxW > 0)
+                    TagChip(g, gHitMain, tagX, cy, tagW, tagTxt, tgFg, tgBg, tgFg, L"");
             }
         }
         g.Restore(hs);
@@ -1760,6 +2198,19 @@ static bool EnsureCache(int w, int h)
     return true;
 }
 
+// --savepng=<path>：整窗画完一帧就把画布存成 PNG 并退出。
+// 截图不必再抢前台（桌面上开着别的窗口时 SetForegroundWindow 常被系统顶掉），只在 lab 里用。
+static std::wstring gSavePng;
+static void SaveCachePng(const std::wstring& path)
+{
+    if (!gCache) return;
+    CLSID png;
+    png.Data1 = 0x557cf406; png.Data2 = 0x1a04; png.Data3 = 0x11d3;
+    png.Data4[0] = 0x9a; png.Data4[1] = 0x73; png.Data4[2] = 0x00;
+    png.Data4[3] = 0x00; png.Data4[4] = 0xf8; png.Data4[5] = 0x1e; png.Data4[6] = 0xf3; png.Data4[7] = 0x2e;
+    gCache->Save(path.c_str(), &png, NULL);
+}
+
 // 名册栏的几何全局量一律是"本栏坐标"，画完后必须整体右移 NW*S 才对得上窗口坐标。
 // 整窗重画和局部重画都要调用它，否则局部重画会把偏移量覆盖掉（点击就全落到假坐标上）。
 static void OffsetLeftGeom(float offX)
@@ -1944,6 +2395,26 @@ static void HealthRefreshText()
 
 // 一排三张窄卡（等宽、同高 58）：左「Nahimic 修复」、中「控制台体检」、右「注入拦截」
 // 前两张占 2/3，第三张占 1/3（用户指定的位置：修复和打开追踪器右边那一格）
+// 窄卡标题 + 右上状态词：按标题实测宽度给状态词让位。
+// 原来标题框写死 cw-72、状态词死钉在 cw-56 起，中文够用；译文一长（「Nahimic fix」写成
+// 「Nahimic-Reparatur …」那种）两边就压在同一个像素上。现在先量标题，再拿剩下的宽度给状态词。
+static void CardHead(Graphics& g, float x, float cw, float fy, const wchar_t* title,
+                    const std::wstring& st, Color stc)
+{
+    // 先量状态词的真实宽度：它右对齐钉在卡右内边，左边到哪儿就是标题能用的尽头。
+    // 原来两处宽度都是写死的（标题 cw-52、状态词 44 钉在 cw-56），中文刚好贴边不显眼；
+    // 译文一长（「Nahimic-Reparatur」「未使用に近い」这类）两边就叠在同一行像素上。
+    float ws = MeasureText(g, st, 9.5f) + 2;
+    if (ws > cw * 0.52f) ws = cw * 0.52f;         // 状态词再长也只占一半卡，标题好歹留半张
+    if (ws < 24) ws = 24;
+    float sx = x + cw - 12 - ws;
+    float tw = MeasureText(g, title, 11.8f, true);
+    float availTitle = (sx - 6) - (x + 12);        // 留 6px 空隙，别贴着状态词
+    if (tw > availTitle) tw = availTitle;
+    if (tw < 18) tw = 18;
+    Text(g, EllipText(g, title, 11.8f, tw + 8), x + 12, fy + 8, tw + 2, 18, 11.8f, KTX, true);
+    Text(g, EllipText(g, st, 9.5f, ws + 2), sx, fy + 11, ws, 16, 9.5f, stc, false, StringAlignmentFar);
+}
 static void DrawFixCards(Graphics& g, float x, float w, float fy)
 {
     float gap = 10, fh = 58;
@@ -1952,12 +2423,11 @@ static void DrawFixCards(Graphics& g, float x, float w, float fy)
     // 左：修复
     {
         RoundRect(g, R(x, fy, cw, fh), 6, KCARD, true, KLINE, 1.0f);
-        Text(g, L"Nahimic 修复", x + 12, fy + 8, cw - 52, 18, 11.8f, KTX, true, StringAlignmentNear, NULL);
+        // 标题和状态词交给 CardHead，别互相压（见它的注释）
         Color stc = ui.fixState == 1 ? KCY : (ui.fixState == 3 ? KBAD : KDIM2);
         std::wstring stTxt = ui.fixBusy ? L"修复中"
             : (ui.fixState == 0 ? L"未用过" : (ui.fixState == 1 ? L"已修好" : L"没修好"));
-        Text(g, EllipText(g, stTxt, 9, 44), x + cw - 56, fy + 11, 44, 16, 9.5f, stc,
-             false, StringAlignmentFar, NULL);
+        CardHead(g, x, cw, fy, L"Nahimic 修复", stTxt, stc);
 
         RectF fb = R(x + 12, fy + 30, cw - 24, 24);
         RoundRect(g, fb, 5, KBTNBG2, true, KLINE2, 1.0f);   // 与「控制台体检」那颗按钮同一套色
@@ -1970,14 +2440,13 @@ static void DrawFixCards(Graphics& g, float x, float w, float fy)
     {
         float rx = x + cw + gap;
         RoundRect(g, R(rx, fy, cw, fh), 6, KCARD, true, KLINE, 1.0f);
-        Text(g, L"控制台状态", rx + 12, fy + 8, cw - 52, 18, 11.8f, KTX, true, StringAlignmentNear, NULL);
+
         std::wstring sv = ui.svcTxt;
         Color sc = KCY;
         if (ui.svcLevel == 1) sc = KWARN;
         else if (ui.svcLevel == 2) sc = KBAD;
         else if (ui.svcLevel == 3) sc = KDIM2;
-        Text(g, EllipText(g, sv, 9, 44), rx + cw - 56, fy + 11, 44, 16, 9.5f, sc,
-             false, StringAlignmentFar, NULL);
+        CardHead(g, rx, cw, fy, L"控制台状态", sv, sc);
 
         RectF sb = R(rx + 12, fy + 30, cw - 24, 24);
         RoundRect(g, sb, 5, KBTNBG2, true, KLINE2, 1.0f);
@@ -1991,11 +2460,10 @@ static void DrawFixCards(Graphics& g, float x, float w, float fy)
     {
         float tx = x + (cw + gap) * 2;
         RoundRect(g, R(tx, fy, cw, fh), 6, KCARD, true, KLINE, 1.0f);
-        Text(g, L"注入拦截", tx + 12, fy + 8, cw - 52, 18, 11.8f, KTX, true, StringAlignmentNear, NULL);
+
         std::wstring st = ui.injBusy ? L"切换中" : (ui.injBlocked ? L"已拦截" : L"未启用");
         Color injSt = ui.injBusy ? KDIM : (ui.injBlocked ? KWARN : KDIM2);
-        Text(g, EllipText(g, st, 9, 44), tx + cw - 56, fy + 11, 44, 16, 9.5f, injSt,
-             false, StringAlignmentFar, NULL);
+        CardHead(g, tx, cw, fy, L"注入拦截", st, injSt);
 
         RectF ib = R(tx + 12, fy + 30, cw - 24, 24);
         Color ibg = (ui.injBlocked && !ui.injBusy) ? C(58, 44, 20) : KBTNBG2;
@@ -2083,11 +2551,11 @@ static void DrawBridgeCol(Graphics& g, float H)
                       : (ui.devs.empty() ? L"（没枚举到播放端点）" : L"（没有能用的声卡，点开挑一张）");
     if (ui.devSel >= 0 && ui.devSel < (int)ui.devs.size() && ui.devs[ui.devSel].ch > 0) {
         const DevItem& sd = ui.devs[ui.devSel];
-        if (sd.builtin) dn += L"  ·  原生";
+        if (sd.builtin) dn += Tr(L"  ·  原生");
         if (sd.maxCh > sd.ch)
-            dn += L"  ·  现在 " + ChName(sd.ch) + L" / 最高 " + ChName(sd.maxCh);
+            dn += Fmt(L"  ·  现在 %s / 最高 %s", ChName(sd.ch).c_str(), ChName(sd.maxCh).c_str());
         else
-            dn += L"  ·  " + ChName(sd.ch);
+            dn += Fmt(L"  ·  %s", ChName(sd.ch).c_str());
     }
     Text(g, EllipText(g, dn, 12.5f, w - 68), x + 22, y + 93, w - 68, 22, 12.5f, KTX);
     Text(g, L"\u25be", x + w - 36, y + 94, 18, 20, 12, KDIM, false, StringAlignmentCenter);
@@ -2127,12 +2595,12 @@ static void DrawBridgeCol(Graphics& g, float H)
 
     // 一颗按钮管三件事：没开 → 按选中的走法开；开着且选中的就是当前的 → 停；
     // 开着但要换走法 → 换成新的那一档（桥不重开）
-    std::wstring segName = (rmSel == L"all") ? L"全部走桥接"
-                          : (rmSel == L"app" ? L"指定游戏" : L"手动");
+    std::wstring segName = Tr(rmSel == L"all" ? L"全部走桥接"
+                          : (rmSel == L"app" ? L"指定游戏" : L"手动"));
     bool stopMode = on && (rmSel == rmNow);
     std::wstring btnTxt = !on ? std::wstring(L"开始桥接")
                         : (stopMode ? std::wstring(L"停止桥接")
-                                    : std::wstring(L"换成「") + segName + L"」");
+                                    : Fmt(L"换成「%s」", segName.c_str()));
     RectF bb = R(x + 14, y + 162 + appDy, w - 28, 34);
     RoundRect(g, bb, 5, stopMode ? KBADBG : KBTNBG2, true, stopMode ? KBAD : KLINE2, 1.0f);
     Text(g, EllipText(g, btnTxt, 12.5f, w - 40), x + 14, y + 168 + appDy, w - 28, 24, 12.5f,
@@ -2142,11 +2610,11 @@ static void DrawBridgeCol(Graphics& g, float H)
     if (on && rmNow == L"app" && !AppTarget().empty()) {
         std::wstring nm = DisplayNameOf(ExeNameOfPath(AppTarget()), L"");
         std::wstring st = (gAppRc == 0) ? L"已走桥接" : L"等它出声就切过去";
-        Text(g, EllipText(g, nm + L"：" + st, 10.5f, w - 28), x + 14, y + 198 + appDy,
+        Text(g, EllipText(g, Fmt(L"%s：%s", nm.c_str(), Tr(st).c_str()), 10.5f, w - 28), x + 14, y + 198 + appDy,
              w - 28, 18, 10.5f, gAppRc == 0 ? KCY : KDIM2, false, StringAlignmentCenter);
     }
     else if (!on && rmSel == L"app" && !AppTarget().empty())
-        Text(g, EllipText(g, DisplayNameOf(ExeNameOfPath(AppTarget()), L"") + L"：按下按钮才接过去", 10.5f, w - 28),
+        Text(g, EllipText(g, DisplayNameOf(ExeNameOfPath(AppTarget()), L"") + Tr(L"：按下按钮才接过去"), 10.5f, w - 28),
              x + 14, y + 198 + appDy, w - 28, 18, 10.5f, KDIM2, false, StringAlignmentCenter);
     else if (on)
         Text(g, Fmt(L"%dch / %dHz · 已开 %s", ui.bs.srcCh, ui.bs.rate, UptimeText(ui.bs.uptimeSec).c_str()),
@@ -2850,11 +3318,12 @@ static LRESULT CALLBACK NameDlgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         HGDIOBJ oldF = SelectObject(dc, f);
         SetTextColor(dc, RGB(226, 236, 246));
         RECT tr = { (int)(18 * S), (int)(14 * S), rc.right, (int)(40 * S) };
-        DrawTextW(dc, L"给这个游戏起个名字", -1, &tr, DT_LEFT | DT_SINGLELINE);
+        std::wstring tName = Tr(L"给这个游戏起个名字");
+        DrawTextW(dc, tName.c_str(), -1, &tr, DT_LEFT | DT_SINGLELINE);
         SetTextColor(dc, RGB(132, 154, 178));
         RECT hr = { (int)(18 * S), (int)(40 * S), rc.right - (int)(18 * S), (int)(60 * S) };
-        DrawTextW(dc, L"只影响这里显示的名字；许可证和登记照旧写英文名。留空＝用自动名。",
-                  -1, &hr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring tHint = Tr(L"只影响这里显示的名字；许可证和登记照旧写英文名。留空＝用自动名。");
+        DrawTextW(dc, tHint.c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         RECT ok, cc;
         NameDlgBtns(h, &ok, &cc);
@@ -2865,9 +3334,11 @@ static LRESULT CALLBACK NameDlgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         FillRect(dc, &cc, bcc);
         DeleteObject(bcc);
         SetTextColor(dc, RGB(6, 24, 32));
-        DrawTextW(dc, L"确定", -1, &ok, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        std::wstring tOk = Tr(L"确定");
+        DrawTextW(dc, tOk.c_str(), -1, &ok, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SetTextColor(dc, RGB(210, 226, 246));
-        DrawTextW(dc, L"取消", -1, &cc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        std::wstring tCc = Tr(L"取消");
+        DrawTextW(dc, tCc.c_str(), -1, &cc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, oldF);
         EndPaint(h, &ps);
         return 0;
@@ -2932,6 +3403,7 @@ static HICON TrayIconGet()
 }
 static void TrayAdd(const std::wstring& tip)
 {
+    gTrayTipSrc = tip;            // 记原文：切语言时按它重写，不用把译文再翻一遍
     memset(&gNid, 0, sizeof(gNid));
     gNid.cbSize = sizeof(gNid);
     gNid.hWnd = gHwnd;
@@ -2939,7 +3411,10 @@ static void TrayAdd(const std::wstring& tip)
     gNid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     gNid.uCallbackMessage = WM_TRAYICON;
     gNid.hIcon = TrayIconGet();
-    wcsncpy_s(gNid.szTip, tip.c_str(), _TRUNCATE);
+    // 提示文字也要走查表：这里直画 GDI，不经过 Text/TextW 那两个出口
+    std::wstring tip2 = Tr(tip);
+    wcsncpy_s(gNid.szTip, tip2.c_str(), _TRUNCATE);
+    DbgLog(L"tray tip=" + tip2);   // 把最终写进去的那串记下来，方便核对译文
     // 不弹气泡/系统通知：收进托盘是静默动作，只在悬停提示里说明状态就够了
     if (gTrayOn) Shell_NotifyIconW(NIM_MODIFY, &gNid);
     else {
@@ -2993,12 +3468,13 @@ static void LatOsdPaint()
     Font font(&ff, fs * S, FontStyleBold, UnitPixel);
     StringFormat sf((INT)StringFormatFlagsNoWrap);
     float wL = 0, wV = 0, lh = 0;
+    std::wstring lbl = Tr(L"桥接延迟");   // 浮窗是另一条绘制路径（直画 DrawString），得自己查一次表
     {
         Bitmap probe(8, 8, PixelFormat32bppPARGB);
         Graphics gp(&probe);
         gp.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         lh = font.GetHeight(&gp);
-        wL = MeasureText(gp, L"桥接延迟", fs, true) * S;
+        wL = MeasureText(gp, lbl, fs, true) * S;
         wV = MeasureText(gp, L"0000 ms", fs, true) * S;
     }
     const float padX = 8 * S, padY = 3 * S, gap = 12 * S;
@@ -3037,7 +3513,7 @@ static void LatOsdPaint()
             g.DrawString(s.c_str(), -1, &font, r2, &sf, &br);
         };
         float x = padX;
-        put(L"桥接延迟", x, Color(240, 244, 250)); x += wL + gap;
+        put(lbl, x, Color(240, 244, 250)); x += wL + gap;
         put(mok ? Fmt(L"%4.0f ms", ui.bs.latMeasMs) : L"—", x,
             mok ? Color(120, 232, 246) : Color(160, 168, 178));
     }
@@ -3207,7 +3683,8 @@ static bool AskDisplayName(std::wstring& val)
     int y = orc.top + ((orc.bottom - orc.top) - hgt) / 2;
     gNameOut = &val;
     gNameOk = false;
-    gNameDlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"NahiNameDlg", L"起个名字",
+    std::wstring nameTtl = Tr(L"起个名字");
+    gNameDlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"NahiNameDlg", nameTtl.c_str(),
                                WS_POPUP | WS_CLIPCHILDREN, x, y, w, hgt, gHwnd, NULL, GetModuleHandleW(NULL), NULL);
     if (!gNameDlg) { gNameOut = NULL; return false; }
     RECT rc; GetClientRect(gNameDlg, &rc);
@@ -3507,7 +3984,7 @@ L"【免责声明】\n"
 L"\n"
 L"本工具指「（OvO）NHM 工具箱」。请在使用前完整读一遍。\n"
 L"\n"
-L"第一次打开时界面会先弹一份七条摘要，从那儿能进来看这份全文；点「我已阅读并同意」才能继续，点「不同意，退出」程序直接关掉，什么都不改。这份声明按 ESC 关不掉。\n"
+L"用法：点「我已阅读并同意」才能继续；点「不同意，退出」程序直接关掉，什么都不改。这份声明按 ESC 关不掉。\n"
 L"\n"
 L"一、这是个什么工具\n"
 L"\n"
@@ -3628,6 +4105,28 @@ static const wchar_t* DocSubOf(int kind)
 static float gDocTotalH = 0;   // 正文总高（逻辑像素），画一次记一次，滚轮靠它夹上限
 static float gDocViewH = 0;    // 正文可视区高（逻辑像素）
 
+// 免责声明正文最上面那段「语言范围」提示：中文原文编进 exe，但这一段允许语言包覆盖
+// （语言包里的键是 @notice.docdisc），这样外语用户至少能读懂这句，后面的长文仍是中文。
+static const wchar_t* kDocNotice =
+L"本声明与使用说明以中文版为唯一依据；如果你不太懂中文，建议自己再翻一遍，任何译文都仅供参考。英文语言包由作者随工具提供（AI 生成），其他语言的包来自社区。\n"
+L"\n"
+L"这是个人做的小工具，不靠它赚钱。手写版说明我给了译文，但免责全文这类长文不打算逐门语言各存一份：每多一门语言，配置里就多压一大段正文，内存和每次重画的开销跟着涨，以后改一句还得挨个语言同步，很容易漏。所以长文一律以中文版为准，界面文案的多语言交给使用者自己准备的语言包。\n"
+L"\n";
+static std::wstring DocNoticeText()
+{
+    std::map<std::wstring, std::wstring>::const_iterator it = gLang.find(L"@notice.docdisc");
+    if (it != gLang.end() && !it->second.empty()) return it->second;
+    return kDocNotice;
+}
+// 手写版使用说明：外语模式下允许整篇被语言包覆盖（键 @doc.hand，译文是整篇长文）。
+// AI 版没有这条通道——外语模式干脆不给入口。
+static std::wstring DocHandText()
+{
+    std::map<std::wstring, std::wstring>::const_iterator it = gLang.find(L"@doc.hand");
+    if (it != gLang.end() && !it->second.empty()) return it->second;
+    return kDocHand;
+}
+
 // 画正文；顺手把 scroll 夹进合法范围，返回总高
 static float DrawDocBody(Graphics& g, RectF area, int kind, float& scroll)
 {
@@ -3638,8 +4137,13 @@ static float DrawDocBody(Graphics& g, RectF area, int kind, float& scroll)
     fmt.SetTrimming(StringTrimmingNone);
     fmt.SetLineAlignment(StringAlignmentNear);
     fmt.SetAlignment(StringAlignmentNear);
-    const wchar_t* t = DocPtrOf(kind);
-    int n = (int)wcslen(t);
+    // 免责全文前面先接一段语言范围提示（可被语言包翻译），正文本身照旧是中文原文
+    std::wstring text;
+    if (kind == 2) { text = DocNoticeText(); text += DocPtrOf(kind); }
+    else if (kind == 0) text = DocHandText();
+    else text = DocPtrOf(kind);
+    const wchar_t* t = text.c_str();
+    int n = (int)text.size();
     RectF layout(area.X, area.Y, area.Width, 24000.0f * S);
     RectF need(0, 0, 0, 0);
     g.MeasureString(t, n, &font, layout, &fmt, &need);
@@ -3670,12 +4174,21 @@ static void DrawModal(Graphics& g)
 
     if (ui.modal == M_DISCLAIM) {
         // 启动时的免责声明：读完要么同意（可勾「下次不再显示」），要么退出
-        float W = 660, Hh = 552;
+        // 外语模式：这一屏只留那句「以中文版为准、请自行翻译」，七条摘要不摆（摆出来也读不懂），卡片也收矮
+        bool dscForeign = !gLang.empty();
+        float W = 660;
+        // 外语模式这张卡只摆那句提示，高度按译文的实际折行高度算（各语言长短差得远，写死就压行）
+        float noticeH = dscForeign ? MeasureTextH(g, DocNoticeText(), 12.5, W - 40) : 0;
+        float Hh = dscForeign ? (74 + noticeH + 12 + 124) : 552;
+        if (Hh > Hl - 20) Hh = Hl - 20;
         float cx = (Wl - W) / 2, cy = (Hl - Hh) / 2;
         if (cy < 10) cy = 10;
         RectF rc = R(cx, cy, W, Hh);
         ModalCard(g, rc, L"免责声明", L"（OvO）NHM 工具箱 · 使用本工具前，请先读完");
         float x = cx + 20, y = cy + 64;
+        if (dscForeign) {
+            TextW(g, DocNoticeText(), x, y + 10, W - 40, Hh - 210, 12.5, KTX);
+        } else
         TextW(g, L"① 这是个人做的工具，专门给 Nahimic 的声音追踪做适配，跟 Nahimic 的厂商没有任何隶属关系，也没有得到授权或认可，只是在本机上借用它已有的功能。做它带着公益的心思：网上靠听声辨位的辅助工具大多要收费、配置也麻烦，听障朋友玩需要听声辨位的游戏最吃亏，而这个功能在本机试过确实能适配，作者就想让他们也能用上，算是力所能及的小事。如果 Nahimic 的厂商不希望有这种第三方适配，请到项目的 GitHub 页面提一个 issue 告诉作者，作者会立刻停止分发并下架。\n"
               L"② 它只在你本机动手：往 Nahimic 认程序的名单里加行、给它记「要给谁开雷达」、重启它的服务、把声音从一张声卡搬到另一张。不联网，不上传任何东西。\n"
               L"③ 改这些有风险：控制台可能打不开、声音可能出毛病、游戏里的表现可能变样，严重的会让游戏或者 Nahimic 崩。工具里备了两个补救：一是「一键修复」，专治控制台弹「此设备可能不受支持」——这些毛病不使用本工具也会出现，原因是控制台不会自己刷新，还连着旧的底层服务；二是「恢复纯净状态」。两个都不保证一定能还原成你想要的样子。\n"
@@ -3699,6 +4212,14 @@ static void DrawModal(Graphics& g)
         RoundRect(g, fub, 6, KBTNBG2, true, KLINE2, 1.0f);
         Text(g, L"查看全文", fub.X / S, fub.Y / S + 7, fub.Width / S, 20, 11, KCY, false, StringAlignmentCenter);
         HitAdd(gHitModal, L"docFull", fub);
+        // 语言：第一次打开就卡在这儿，看不懂正文的人第一步就得能换成自己的语言
+        {
+            RectF lgb = R(cx + 150, cy + Hh - 46, 148, 32);
+            RoundRect(g, lgb, 6, KBTNBG2, true, KLINE2, 1.0f);
+            Text(g, Fmt(L"语言：%s", LangCurName().c_str()), lgb.X / S + 4, lgb.Y / S + 7,
+                 lgb.Width / S - 8, 20, 11, KTX, false, StringAlignmentCenter);
+            HitAdd(gHitModal, L"langPick", lgb);
+        }
         // 「下次不再显示」勾选项（状态落在 NHMToolbox.ini 的 [app] disclaimer）
         RectF box = R(x, cy + Hh - 92, 15, 15);
         RoundRect(g, box, 3, ui.dscNoMore ? C(16, 50, 60) : KBTNBG2, true,
@@ -3747,26 +4268,86 @@ static void DrawModal(Graphics& g)
 
 
     if (ui.modal == M_HELP) {
-        float W = 560, Hh = 366;
+        // 外语模式少一项（没有 AI 版），卡片跟着收矮一点，别留一大片空
+        bool helpForeign = !gLang.empty();
+        float W = 560, Hh = helpForeign ? 316 : 366;
         float cx = (Wl - W) / 2, cy = (Hl - Hh) / 2;
         RectF rc = R(cx, cy, W, Hh);
-        ModalCard(g, rc, L"使用说明", L"两个版本文案不同，内容一样准；拿不准就看 AI 版");
+        // 外语模式不给 AI 版（那篇只有中文，给了也读不懂），只留手写版 / 免责全文 / 项目主页
+        ModalCard(g, rc, L"使用说明",
+                  helpForeign ? L"手写版有译文；免责全文只有中文，以中文版为准"
+                              : L"两个版本文案不同，内容一样准；拿不准就看 AI 版");
         const wchar_t* ids[4] = { L"doc:0", L"doc:1", L"doc:2", L"ghOpen" };
         const wchar_t* t1[4] = { L"手写版", L"AI 版", L"免责声明 · 全文", L"项目主页" };
         const wchar_t* t2[4] = { L"作者本人写的，语气随意一点", L"按界面上每一块排的，哪块不会就翻到哪块", L"跟第一次打开时弹的是同一份，想重读就看这里", L"github.com/sixwater2025/nhm-toolbox · 提 issue、看更新都在这儿" };
+        int pick[4] = { 0, 1, 2, 3 };
+        int cnt = 4;
+        if (helpForeign) { pick[0] = 0; pick[1] = 2; pick[2] = 3; cnt = 3; }
         float bx = cx + 18, by = cy + 64, bw = W - 36, bh = 50;
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < cnt; k++) {
+            int m = pick[k];
             float yy = by + k * (bh + 10);
             RectF b = R(bx, yy, bw, bh);
             RoundRect(g, b, 6, KBTNBG2, true, KLINE2, 1.0f);
-            Text(g, t1[k], bx + 16, yy + 7, bw - 32, 20, 12.5f, (k == 2 ? KTX : KCY), true);
-            Text(g, t2[k], bx + 16, yy + 27, bw - 32, 18, 10.5f, KDIM2);
-            HitAdd(gHitModal, ids[k], b);
+            Text(g, t1[m], bx + 16, yy + 7, bw - 32, 20, 12.5f, (m == 2 ? KTX : KCY), true);
+            Text(g, t2[m], bx + 16, yy + 27, bw - 32, 18, 10.5f, KDIM2);
+            HitAdd(gHitModal, ids[m], b);
         }
         RectF cb = R(cx + W - 110, cy + Hh - 50, 92, 30);
         RoundRect(g, cb, 6, KBTNBG2, true, KLINE2, 1.0f);
         Text(g, L"关闭", cb.X / S, cb.Y / S + 6, cb.Width / S, 20, 11, KDIM, false, StringAlignmentCenter);
         HitAdd(gHitModal, L"mClose", cb);
+        // 语言：常驻在这儿，随时能换（免责弹层过了「下次不再显示」也不至于找不着）
+        {
+            RectF lgb = R(cx + 18, cy + Hh - 50, 196, 30);
+            RoundRect(g, lgb, 6, KBTNBG2, true, KLINE2, 1.0f);
+            Text(g, Fmt(L"语言：%s", LangCurName().c_str()), lgb.X / S + 6, lgb.Y / S + 6,
+                 lgb.Width / S - 12, 20, 10.5, KTX, false, StringAlignmentCenter);
+            HitAdd(gHitModal, L"langPick", lgb);
+        }
+        return;
+    }
+
+    if (ui.modal == M_LANG) {
+        // 语言列表：中文内置，其余每一门都是 lang\ 里的一个 ini
+        if (gLangs.empty()) LangScan();
+        int n = (int)gLangs.size();
+        float W = 448, rowH = 46, gap = 8;
+        float Hh = 58 + n * (rowH + gap) + 52;   // 副标题去掉后上半部分收矮一点
+        float cx = (Wl - W) / 2, cy = (Hl - Hh) / 2;
+        if (cy < 10) cy = 10;
+        RectF rc = R(cx, cy, W, Hh);
+        ModalCard(g, rc, L"界面语言", L"");     // 副标题那一句没实际用处，去掉
+        float y = cy + 52;
+        for (int i = 0; i < n; i++) {
+            bool cur = (gLangs[i].code == gLangCode);
+            RectF b = R(cx + 18, y, W - 36, rowH);
+            RoundRect(g, b, 6, cur ? KCARD2 : KBTNBG2, true, cur ? KCY : KLINE2, 1.0f);
+            Text(g, gLangs[i].name, cx + 32, y + 5, W - 190, 22, 13, cur ? KCY : KTX, true);
+            Text(g, gLangs[i].code, cx + 32, y + 26, W - 190, 16, 9.5, KDIM2);
+            // 这份译文现在存在哪儿：配置里（语言包可以删）还是还在语言包文件里
+            if (gLangs[i].src != 0) {
+                Text(g, gLangs[i].src == 1 ? L"已在配置" : L"语言包",
+                     cx + W - 18 - 96, y + 29, 96, 16, 9, gLangs[i].src == 1 ? KDIM : KCY,
+                     false, StringAlignmentNear);
+            }
+            if (cur) {
+                // 勾是符号不用翻，只有「当前」两个字要跟语言走
+                std::wstring curLbl = L"\u2713 " + Tr(L"当前");
+                Text(g, curLbl, cx + W - 18 - 96, y + 9, 96, 20, 11, KCY, true, StringAlignmentCenter);
+            }
+            HitAdd(gHitModal, L"lang:" + gLangs[i].code, b);
+            y += rowH + gap;
+        }
+        RectF cb = R(cx + W - 18 - 92, cy + Hh - 42, 92, 30);
+        RoundRect(g, cb, 6, KBTNBG2, true, KLINE2, 1.0f);
+        Text(g, L"关闭", cb.X / S, cb.Y / S + 6, cb.Width / S, 20, 11, KDIM, false, StringAlignmentCenter);
+        HitAdd(gHitModal, L"mClose", cb);
+        // 导入入口：不用非得把文件塞进 lang 目录，随便放哪儿选一下就行
+        RectF ib = R(cx + W - 18 - 92 - 10 - 132, cy + Hh - 42, 132, 30);
+        RoundRect(g, ib, 6, KBTNBG2, true, KLINE2, 1.0f);
+        Text(g, L"导入语言包…", ib.X / S, ib.Y / S + 6, ib.Width / S, 20, 11, KCY, true, StringAlignmentCenter);
+        HitAdd(gHitModal, L"langImp", ib);
         return;
     }
 
@@ -3875,15 +4456,15 @@ static void DrawModal(Graphics& g)
                 if (d.state == 2) {
                     if (d.maxCh > 0) {
                         // 停着的时候量不到，这数是它上次在用时量到的，说清楚免得被当成实时值
-                        tail = L"上次测到 " + ChName(d.maxCh) + L" · 右键启用";
+                        tail = Fmt(L"上次测到 %s · 右键启用", ChName(d.maxCh).c_str());
                         tailC = (d.maxCh >= 8) ? KWARN : KDIM;
                     } else if (d.declCh > 0) {
                         // 没量过：问驱动它"声明"到几声道。声明只是上限、还可能虚高，必须标"未验证"
-                        tail = L"最多 " + ChName(d.declCh) + L"（未验证）· 右键启用";
+                        tail = Fmt(L"最多 %s（未验证）· 右键启用", ChName(d.declCh).c_str());
                         tailC = (d.declCh >= 8) ? KWARN : KDIM;
                     } else if (d.savCh > 0) {
                         // 我们没量过它，但系统里存着它上次的声道格式 —— 也照实说，别留空
-                        tail = L"系统里存的 " + ChName(d.savCh) + L" · 右键启用";
+                        tail = Fmt(L"系统里存的 %s · 右键启用", ChName(d.savCh).c_str());
                         tailC = (d.savCh >= 8) ? KWARN : KDIM;
                     } else {
                         tail = L"上限未知 · 右键启用";
@@ -3894,10 +4475,10 @@ static void DrawModal(Graphics& g)
             } else if (d.ch >= 8) {
                 tail = L"7.1 ✓"; tailC = KCY;
             } else if (d.maxCh > d.ch) {
-                tail = L"现在 " + ChName(d.ch) + L" · 最高 " + ChName(d.maxCh);
+                tail = Fmt(L"现在 %s · 最高 %s", ChName(d.ch).c_str(), ChName(d.maxCh).c_str());
                 tailC = (d.maxCh >= 8) ? KWARN : KDIM;
             } else {
-                tail = L"现在 " + ChName(d.ch);
+                tail = Fmt(L"现在 %s", ChName(d.ch).c_str());
             }
             Text(g, tail, x + rowW - 12 - rtW, y + 7, rtW, 17, 9.5f, tailC, false, StringAlignmentFar);
             HitAdd(gHitModal, L"dev:" + std::to_wstring(i), rr);
@@ -3945,8 +4526,8 @@ static void DrawModal(Graphics& g)
             std::wstring tail = a.size ? Fmt(L"%.1f MB", (double)a.size / 1048576.0) : L"";
             if (tail.empty()) tail = L"—";
             Text(g, tail, x + W - 176, y + 4, 74, 17, 10, KDIM, false, StringAlignmentFar);
-            if (a.inDat) Badge(g, x + W - 96, y + 4, L"许可证里有", KCY, KSTBG, 9.f);
-            else if (!a.win) Badge(g, x + W - 96, y + 4, L"托盘/后台", KDIM, KBTNBG2, 9.f);
+            if (a.inDat) Badge(g, x + W - 96, y + 4, L"许可证里有", KCY, KSTBG, 9.f, 0, 88);
+            else if (!a.win) Badge(g, x + W - 96, y + 4, L"托盘/后台", KDIM, KBTNBG2, 9.f, 0, 88);
             Text(g, a.path.empty() ? L"读不到完整路径 —— 换成管理员权限的 NHMToolbox.exe 再抓" : a.path,
                  x + 10, y + 22, W - 44, 14, 8.5f, a.path.empty() ? KWARN : KDIM2, false,
                  StringAlignmentNear, MONO);
@@ -3997,9 +4578,9 @@ static void DrawModal(Graphics& g)
                 const RunApp& a = gRuns[i];
                 Text(g, EllipText(g, ExeNameOfPath(a.path), 11.5f, W - 250), x + 10, y + 4, W - 250, 18,
                      11.5f, KTX, true);
-                if (!a.win) Badge(g, x + W - 96, y + 4, L"托盘/后台", KDIM, KBTNBG2, 9.f);
+                if (!a.win) Badge(g, x + W - 96, y + 4, L"托盘/后台", KDIM, KBTNBG2, 9.f, 0, 88);
                 if (!a.path.empty() && _wcsicmp(a.path.c_str(), tgt.c_str()) == 0)
-                    Badge(g, x + W - 162, y + 4, L"已选", KCY, KSTBG, 9.f);
+                    Badge(g, x + W - 162, y + 4, L"已选", KCY, KSTBG, 9.f, 0, 56);
                 Text(g, a.path.empty() ? L"读不到完整路径 —— 换成管理员权限的程序再抓" : a.path,
                      x + 10, y + 22, W - 44, 14, 8.5f, a.path.empty() ? KWARN : KDIM2, false,
                      StringAlignmentNear, MONO);
@@ -4012,7 +4593,7 @@ static void DrawModal(Graphics& g)
                 Badge(g, x + W - 96, y + 4, run ? L"就在跑" : L"没在跑",
                       run ? KCY : KDIM, run ? KSTBG : KBTNBG2, 9.f);
                 if (!tgtExe.empty() && Low(a.exe) == tgtExe)
-                    Badge(g, x + W - 162, y + 4, L"已选", KCY, KSTBG, 9.f);
+                    Badge(g, x + W - 162, y + 4, L"已选", KCY, KSTBG, 9.f, 0, 56);
                 DatLine dl;
                 std::wstring plat = DatHasExe(a.exe, &dl) ? PlatOf(dl) : std::wstring();
                 std::wstring line2 = a.exe;
@@ -4336,10 +4917,10 @@ static void RefreshOneDevice(int i)
 }
 
 // 声道档位在菜单里的叫法（跟系统「扬声器配置」那张表一致）
-static const wchar_t* DevChLabel(int ch)
+static std::wstring DevChLabel(int ch)
 {
-    return ch == 1 ? L"单声道" : ch == 2 ? L"立体声" : ch == 4 ? L"四声道"
-         : ch == 6 ? L"5.1 环绕" : L"7.1 环绕";
+    return Tr(ch == 1 ? L"单声道" : ch == 2 ? L"立体声" : ch == 4 ? L"四声道"
+              : ch == 6 ? L"5.1 环绕" : L"7.1 环绕");   // 菜单是系统弹的，不经过绘制出口，得自己查
 }
 
 // 这张卡到底能不能切单声道：问系统问不出来 —— 物理卡 IsFormatSupported 说"可以"，
@@ -4394,17 +4975,17 @@ static void DevContextMenu(int i)
         for (int k = 0; k < n; k++) {
             UINT f = MF_STRING;
             if (d.ch == opts[k]) f |= MF_CHECKED;
-            AppendMenuW(m, f, (UINT_PTR)(10 + opts[k]), DevChLabel(opts[k]));
+            AppendMenuW(m, f, (UINT_PTR)(10 + opts[k]), DevChLabel(opts[k]).c_str());
         }
         // 机器自己那块喇叭不给停用：停掉整机就没声了，也没法再从这个菜单里救回来
         if (!d.builtin) {
             AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(m, MF_STRING, 100, L"停用这张卡");
+            AppendMenuW(m, MF_STRING, 100, Tr(L"停用这张卡").c_str());
         }
     } else if (d.state == 2) {
-        AppendMenuW(m, MF_STRING, 200, L"启用这张卡");
+        AppendMenuW(m, MF_STRING, 200, Tr(L"启用这张卡").c_str());
     } else {
-        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"这张现在没插上");
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, Tr(L"这张现在没插上").c_str());
     }
     POINT pt{};
     GetCursorPos(&pt);
@@ -4557,6 +5138,18 @@ static void ResultPopup(bool ok, const std::wstring& title, const std::wstring& 
 }
 
 // 准许时如果不知道这份 exe 的真实位置：让用户指一份。
+// 文件对话框的过滤器是 \0 分隔的一串，没法整串查表，只能逐段翻再拼起来
+static const wchar_t* PickFilter()
+{
+    static std::wstring s;
+    if (s.empty()) {
+        std::wstring a = Tr(L"可执行程序 (*.exe)"), b = Tr(L"所有文件 (*.*)");
+        s = a + std::wstring(1, L'\0') + L"*.exe" + std::wstring(1, L'\0')
+              + b + std::wstring(1, L'\0') + L"*.*" + std::wstring(2, L'\0');
+    }
+    return s.c_str();
+}
+
 // 别拿空路径建登记 —— 服务重启时定位不到会把那条登记删掉，看着就像"点了没反应"。
 static std::wstring PickRealPath(const wchar_t* title)
 {
@@ -4565,11 +5158,12 @@ static std::wstring PickRealPath(const wchar_t* title)
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = gHwnd;
-    ofn.lpstrFilter = L"可执行程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = PickFilter();
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle = title;
+    std::wstring t = Tr(title);
+    ofn.lpstrTitle = t.c_str();
     if (!GetOpenFileNameW(&ofn)) return L"";
     std::wstring picked = file;
     std::wstring better, why;
@@ -4661,7 +5255,7 @@ static void RepairLocateByFile()
                         ui.repExe.c_str(), NahiExeName(picked).c_str()));
         return;
     }
-    Toast(L"已定位到本体：" + NahiExeName(path));
+    Toast(Fmt(L"已定位到本体：%s", NahiExeName(path).c_str()));
     RepairFinishWithPath(path);
 }
 
@@ -4693,7 +5287,7 @@ static void DoRepair(int i)
             Redraw();
             return;
         }
-        Toast(L"已定位到本体：" + NahiExeName(path));
+        Toast(Fmt(L"已定位到本体：%s", NahiExeName(path).c_str()));
         ui.repNeedRestart = true;
         RepairFinishWithPath(path);
         return;
@@ -4798,14 +5392,14 @@ static void DoDelBoth(int i)
         OpResult r = NahiDeleteEntry(t.idx);
         Log(L"删登记：" + r.msg);
         if (!r.ok) okAll = false;
-        what += r.ok ? L"登记删了" : (L"登记没删成：" + r.msg);
+        what += r.ok ? L"登记删了" : Fmt(L"登记没删成：%s", r.msg.c_str());
     }
     if (t.lineNo && t.custom) {
         OpResult r2 = NahiRemoveDatLine(t.lineNo);
         Log(L"删行：" + r2.msg);
         if (!r2.ok) okAll = false;
         if (!what.empty()) what += L"\n";
-        what += r2.ok ? L"许可证删了" : (L"许可证没删成：" + r2.msg);
+        what += r2.ok ? L"许可证删了" : Fmt(L"许可证没删成：%s", r2.msg.c_str());
     }
     if (what.empty()) what = L"这条本来就没东西可删。";
     ResultPopup(okAll, okAll ? L"删除成功" : L"没删干净", okAll ? L"" : what);
@@ -5119,7 +5713,7 @@ static bool BridgeStartNow()
     if (ui.bridgeOn) return true;
     if (ui.devSel < 0 || ui.devSel >= (int)ui.devs.size()) { Toast(L"先选一张声卡"); Redraw(); return false; }
     std::wstring src = ui.devs[ui.devSel].name;
-    Log(L"起桥接：源「" + src + L"」→ 目标「内置扬声器（Nahimic）」");
+    Log(Fmt(L"起桥接：源「%s」→ 目标「内置扬声器（Nahimic）」", src.c_str()));
     int rc = BridgeStart(src.c_str(), L"Nahimic");
     Sleep(250);
     BridgeGetStatus(&ui.bs);
@@ -5271,11 +5865,12 @@ static void PickExe()
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = gHwnd;
-    ofn.lpstrFilter = L"可执行程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = PickFilter();
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle = L"选游戏本体的 exe（不是启动器）";
+    std::wstring ttl = Tr(L"选游戏本体的 exe（不是启动器）");
+    ofn.lpstrTitle = ttl.c_str();
     if (GetOpenFileNameW(&ofn)) {
         std::wstring picked = file;
         ui.addOrig.clear();
@@ -5288,7 +5883,7 @@ static void PickExe()
             ui.addSwapped = true;
             UsePath(better);
             Log(L"选中：" + picked);
-            Log(L"自动换成" + why + L"：" + better);
+            Log(Fmt(L"自动换成%s：%s", Tr(why).c_str(), better.c_str()));
         } else {
             UsePath(picked);
             Log(L"选中：" + picked);
@@ -5297,7 +5892,7 @@ static void PickExe()
             std::wstring dir = picked.substr(0, picked.find_last_of(L'\\'));
             std::wstring hist = HistExeHint(dir);
             if (!hist.empty()) {
-                ui.addHint = L"此程序可能并非游戏本体：" + hist + L" 才是运行时真正出声的那个；请用「抓运行中的…」抓它";
+                ui.addHint = Fmt(L"此程序可能并非游戏本体：%s 才是运行时真正出声的那个；请用「抓运行中的…」抓它", hist.c_str());
                 Log(L"历史提示：" + ui.addHint);
             } else if (found) {
                 ui.addHint = L"这棵树里它是最大的 exe，就它了（启动器＝本体的游戏常见）";
@@ -5600,7 +6195,7 @@ static void DoPureRun()
     Redraw();
     if (!r1.ok) {
         ui.pureDone = true;
-        ui.pureRes.push_back(L"什么都没动 —— " + r1.msg);
+        ui.pureRes.push_back(Fmt(L"什么都没动 —— %s", r1.msg.c_str()));
         ui.pureRes.push_back(L"许可证和登记都是原样，服务状态也没变。");
         Redraw();
         return;
@@ -5619,7 +6214,7 @@ static void DoPureRun()
         ui.pureOk = false;
         ui.pureDone = true;
         ui.pureRes.push_back(L"这次什么都没动 —— 正本读不到（Archives zip 不在或被改）");
-        ui.pureRes.push_back(L"许可证和登记都是原样；服务已经照原样起回来了。" + r4.msg);
+        ui.pureRes.push_back(Fmt(L"许可证和登记都是原样；服务已经照原样起回来了。%s", r4.msg.c_str()));
         RefreshAll(true);
         Redraw();
         return;
@@ -5654,7 +6249,7 @@ static void DoPureRun()
         ui.pureRes.push_back(L"服务已经起回来了；下次开游戏，服务会照许可证重新认一遍。");
         Toast(L"已是纯净状态");
     } else {
-        ui.pureRes.push_back(L"许可证和登记都改了，但服务没起来：" + r4.msg);
+        ui.pureRes.push_back(Fmt(L"许可证和登记都改了，但服务没起来：%s", r4.msg.c_str()));
         ui.pureRes.push_back(L"把 Nahimic 服务手动启动一下。");
     }
     Redraw();
@@ -5842,6 +6437,10 @@ static void OnClick(int px, int py)
             if (ui.modal == M_DOC && ui.docBack == 1) {
                 ui.modal = M_DISCLAIM; ui.docScroll = 0; ui.docBack = 0; Redraw(); return;
             }
+            // 从免责弹层点进来挑语言：关掉也退回免责弹层，就当没同意过
+            if (ui.modal == M_LANG && ui.langBack == 1) {
+                ui.modal = M_DISCLAIM; ui.langBack = 0; Redraw(); return;
+            }
             CloseModal(); return;
         }
         if (id.rfind(L"doc:", 0) == 0) {
@@ -5886,6 +6485,27 @@ static void OnClick(int px, int py)
             return;
         }
         if (id == L"dscQuit") { Log(L"免责声明：不同意，退出"); DestroyWindow(gHwnd); return; }
+        if (id == L"langPick") {
+            ui.langBack = (ui.modal == M_DISCLAIM) ? 1 : 0;
+            LangScan(); ui.modal = M_LANG; Redraw(); return;
+        }
+        if (id == L"langImp") {
+            // 导入：选一份 .nhmlang（老的 .ini 也认）→ 整份收进配置 → 当场切过去
+            std::wstring path = PickLangPack();
+            if (path.empty()) { Redraw(); return; }
+            std::wstring code;
+            if (LangImportFile(path, &code)) {
+                LangApply(code);
+                LangScan();          // 新收进来的这门要立刻出现在列表里
+            }
+            Redraw();
+            return;
+        }
+        if (id.rfind(L"lang:", 0) == 0) {
+            LangApply(id.substr(5));
+            Redraw();
+            return;
+        }
         if (id == L"ghLink") {
             // 打开项目主页（issue 也从那儿提）。失败只是弹一次系统提示，不影响任何功能
             HINSTANCE r = ShellExecuteW(NULL, L"open", L"https://github.com/sixwater2025/nhm-toolbox", NULL, NULL, SW_SHOWNORMAL);
@@ -5978,7 +6598,7 @@ static void OnClick(int px, int py)
                     Redraw();
                     return;
                 }
-                Log(L"补登：从运行中的程序挑到 " + a.path);
+                Log(Fmt(L"补登：从运行中的程序挑到 %s", a.path.c_str()));
                 RepairFinishWithPath(a.path);
                 return;
             }
@@ -6214,6 +6834,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 Graphics gc(gCache);
                 PaintAll(gc, w, h);
                 gDirty = false;
+                if (!gSavePng.empty()) { SaveCachePng(gSavePng); ExitProcess(0); }
             }
         }
         RECT inv = ps.rcPaint;
@@ -6573,6 +7194,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ui.modal = M_DISCLAIM; ui.docScroll = 0; ui.docBack = 0; Redraw();
                 return 0;
             }
+            if (ui.modal == M_LANG && ui.langBack == 1) {
+                ui.modal = M_DISCLAIM; ui.langBack = 0; Redraw();
+                return 0;
+            }
             CloseModal();
         }
         return 0;
@@ -6583,9 +7208,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) { ShowFromTray(); return 0; }
         if (ev == WM_RBUTTONUP) {
             HMENU m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, 1, L"打开主界面");
+            std::wstring tShow = Tr(L"打开主界面"), tExit = Tr(L"退出（会停掉桥接）");
+            AppendMenuW(m, MF_STRING, 1, tShow.c_str());
             AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(m, MF_STRING, 2, L"退出（会停掉桥接）");
+            AppendMenuW(m, MF_STRING, 2, tExit.c_str());
             POINT pt;
             GetCursorPos(&pt);
             SetForegroundWindow(hwnd);
@@ -6634,6 +7260,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     DbgLog(L"=== start ===");
     MigrateOldCfgFiles();       // 老版本三个配置文件 → 合并进 NHMToolbox.ini（只做一次）
     LoadUserNames();
+    LangLoad();                // 语言包（实验）：[app] lang 指定的那门语言，读不到就还是中文
     GdiplusStartupInput gsi;
     ULONG_PTR token = 0;
     GdiplusStartup(&token, &gsi, NULL);
@@ -6658,7 +7285,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
 
-    gHwnd = CreateWindowExW(0, wc.lpszClassName, L"（OvO）NHM 工具箱",
+    std::wstring wtitle = Tr(L"（OvO）NHM 工具箱");
+    gHwnd = CreateWindowExW(0, wc.lpszClassName, wtitle.c_str(),
                             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
                             x, y, w, h, NULL, NULL, hInst, NULL);
     if (!gHwnd) return 0;
@@ -6705,6 +7333,45 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
         ui.dscNoMore = false;      // 默认不勾：勾不勾由用户自己决定
         ui.modal = M_DISCLAIM;
     }
+    // 调试用：命令行带 --help 就直接把「使用说明」那层打开，方便截图和核对文案
+    if (wcsstr(GetCommandLineW(), L"--help")) { ui.modal = M_HELP; }
+    if (wcsstr(GetCommandLineW(), L"--doc"))  { ui.modal = M_DOC;   ui.docKind = 1; ui.docScroll = 0; ui.docBack = 0; }
+    // 同上：直接翻到手写版使用说明（kind=0），核对外语模式下的整篇译文
+    if (wcsstr(GetCommandLineW(), L"--dochand")) { ui.modal = M_DOC; ui.docKind = 0; ui.docScroll = 0; ui.docBack = 0; }
+    // 同上：画完这一帧把整窗存成 PNG 就退出，截图不依赖窗口是否在前台
+    {
+        const wchar_t* sp = wcsstr(GetCommandLineW(), L"--savepng=");
+        if (sp) {
+            std::wstring pth = sp + 10;
+            size_t q = pth.find_first_of(L"\" ");
+            if (q != std::wstring::npos) pth = pth.substr(0, q);
+            gSavePng = pth;
+        }
+    }
+    // 同上：直接翻到免责声明全文（kind=2），核对那行「以中文版为唯一依据」
+    if (wcsstr(GetCommandLineW(), L"--docdisc")) { ui.modal = M_DOC; ui.docKind = 2; ui.docScroll = 0; ui.docBack = 0; }
+    if (wcsstr(GetCommandLineW(), L"--dev"))  { ui.modal = M_DEV; }   // 同上：直接打开选声卡那层
+    if (wcsstr(GetCommandLineW(), L"--add"))  { ui.modal = M_ADD; }   // 同上：直接打开登记适配那层
+    if (wcsstr(GetCommandLineW(), L"--lic"))  { ui.facCollapsed = false; }   // 同上：启动就把许可证那整块展开
+    // 同上：启动就把「屏幕显示」那个延迟浮窗打开（浮窗走另一条绘制路径，得单独核对翻译）
+    if (wcsstr(GetCommandLineW(), L"--osd"))  { ui.latOsd = true; LatOsdShow(true); }
+    if (wcsstr(GetCommandLineW(), L"--tray")) { HideToTray(); }   // 同上：直接收进托盘，核对托盘提示
+    // 同上：直接把「起个名字」那个 GDI 小窗弹出来（它不经过绘制出口，得单独核对）
+    if (wcsstr(GetCommandLineW(), L"--name")) { std::wstring v = L"Test name"; AskDisplayName(v); }
+    // 同上：直接把语言选择那层打开（列表要现场扫 lang\，得单独核对）
+    if (wcsstr(GetCommandLineW(), L"--picker")) { LangScan(); ui.modal = M_LANG; }
+    // 同上：跳过文件对话框，直接从某个路径导入语言包（核对「导入」按钮背后的那条路）
+    if (wcsstr(GetCommandLineW(), L"--import=")) {
+        std::wstring p = std::wstring(wcsstr(GetCommandLineW(), L"--import=") + 9);
+        size_t sp = p.find(L' ');
+        if (sp != std::wstring::npos) p = p.substr(0, sp);
+        std::wstring code;
+        if (LangImportFile(p, &code)) { LangApply(code); LangScan(); ui.modal = M_LANG; }
+    }
+    // 同上：按指定语言直接启动，核对「换了语言整窗是不是当场就变」
+    if (wcsstr(GetCommandLineW(), L"--lang=")) { LangApply(std::wstring(wcsstr(GetCommandLineW(), L"--lang=") + 7)); }
+    // 同上：强制弹出启动免责弹层（配置里已经同意过也弹），核对那颗语言按钮
+    if (wcsstr(GetCommandLineW(), L"--dsc")) { ui.modal = M_DISCLAIM; ui.dscNoMore = false; }
     Redraw();
     SetTimer(gHwnd, 1, 1000, NULL);
     SetTimer(gHwnd, 4, 500, NULL);   // 延迟/雷达用；桥接跑起来时 SyncPollTimer() 会切到 40ms
@@ -6720,6 +7387,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     if (mtx) CloseHandle(mtx);
     return 0;
 }
+
+
+
+
 
 
 
